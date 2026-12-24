@@ -1,0 +1,127 @@
+# Builds ARKIVE Sync for macOS. The source is private and this repository's
+# logs are public, so compiler output, which can quote source, stays on the
+# builder and only finished files are kept. Nothing here can sign an update or
+# publish a release: that happens on the owner's computer (scripts/release-mac
+# in the source repository).
+#
+# Needs the secret ARKIVE_SOURCE_KEY: a read-only deploy key of the source
+# repository. Never add a pull_request trigger here.
+name: Build for macOS
+
+on:
+  workflow_dispatch:
+    inputs:
+      commit:
+        description: Full commit SHA of the source to build
+        required: true
+        type: string
+  push:
+    branches: [claude/mac-build]
+    # Holds the commit to build, for starting a build with a push.
+    paths: [.github/mac-build-commit]
+
+permissions: {}
+
+concurrency:
+  group: mac-build
+  cancel-in-progress: false
+
+env:
+  SOURCE_REPO: Spidey108/Arkive
+
+jobs:
+  build:
+    runs-on: macos-latest
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Get the source
+        env:
+          SOURCE_KEY: ${{ secrets.ARKIVE_SOURCE_KEY }}
+          PUSHED: ${{ github.event_name == 'push' && github.sha || '' }}
+          THIS_REPO: ${{ github.repository }}
+          WANTED: ${{ inputs.commit }}
+        run: |
+          fail() { echo "::error::$1"; exit 1; }
+          [ -n "$SOURCE_KEY" ] || fail "Add the ARKIVE_SOURCE_KEY secret: a read-only deploy key of the source repository."
+          if [ -n "$PUSHED" ]; then
+            WANTED=$(curl -sSf --retry 3 "https://raw.githubusercontent.com/$THIS_REPO/$PUSHED/.github/mac-build-commit" | tr -d '[:space:]')
+          fi
+          [[ "$WANTED" =~ ^[0-9a-f]{40}$ ]] || fail "The commit must be a full, 40-character SHA."
+          umask 077
+          keys=$(mktemp -d)
+          trap 'rm -rf "$keys"' EXIT
+          printf '%s\n' "$SOURCE_KEY" > "$keys/id"
+          # GitHub's published host key.
+          echo "github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl" > "$keys/known_hosts"
+          export GIT_SSH_COMMAND="ssh -i $keys/id -o IdentitiesOnly=yes -o UserKnownHostsFile=$keys/known_hosts -o StrictHostKeyChecking=yes"
+          git init -q source
+          git -C source fetch -q --depth 1 "git@github.com:$SOURCE_REPO.git" "$WANTED" || fail "Could not fetch that commit. Is the deploy key still on the source repository?"
+          git -C source -c advice.detachedHead=false checkout -q FETCH_HEAD
+          echo "Building commit $WANTED"
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: 1.100.0
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+      # No caches: they would hold parts of the source.
+      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
+        with:
+          package_json_file: source/package.json
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          package-manager-cache: false
+
+      - name: Build
+        working-directory: source
+        env:
+          # Ad hoc: Apple silicon runs nothing unsigned that came from the internet.
+          APPLE_SIGNING_IDENTITY: "-"
+          CI: "true"
+        run: |
+          log=$RUNNER_TEMP/build.log
+          # Runs quietly. A failure says which step, and the kinds of error, but
+          # never the output itself.
+          step() {
+            local what=$1; shift
+            echo "$what"
+            "$@" > "$log" 2>&1 && return
+            echo "::error::$what: failed. Its output is not shown, as it can quote private source."
+            grep -oE 'error\[E[0-9]+\]|could not compile `[a-z0-9_-]+`|error TS[0-9]+|ERR_PNPM_[A-Z_]+|No space left on device' "$log" | sort | uniq -c || true
+            exit 1
+          }
+          step "Installing packages" pnpm install --frozen-lockfile
+          step "Building the window" pnpm --filter @arkive/desktop build
+          # Without update signatures: those need the key that stays with the owner.
+          step "Building the app" pnpm --filter @arkive/desktop exec tauri build \
+            --target universal-apple-darwin --bundles app,dmg --config '{"bundle":{"createUpdaterArtifacts":false}}'
+          export MACOSX_DEPLOYMENT_TARGET=11.0
+          for target in aarch64-apple-darwin x86_64-apple-darwin; do
+            step "Building the command ($target)" cargo build --release --locked -p arkive-sync --target "$target"
+          done
+
+          bundles=target/universal-apple-darwin/release/bundle
+          app="$bundles/macos/ARKIVE Sync.app"
+          out=$RUNNER_TEMP/mac
+          mkdir -p "$out/dmg" "$out/macos"
+          step "Checking the signature" codesign --verify --deep --strict "$app"
+          step "Checking the disk image" hdiutil verify "$bundles"/dmg/*.dmg
+          cp "$bundles"/dmg/*.dmg "$out/dmg/"
+          # As the updater wants it: the .app at the top, without macOS's ._ files.
+          COPYFILE_DISABLE=1 tar -czf "$out/macos/ARKIVE Sync.app.tar.gz" -C "$bundles/macos" "ARKIVE Sync.app"
+          lipo -create -output "$out/arkive-sync" \
+            target/aarch64-apple-darwin/release/arkive-sync target/x86_64-apple-darwin/release/arkive-sync
+          step "Signing the command" codesign --force --sign - "$out/arkive-sync"
+          for binary in "$app/Contents/MacOS/arkive-desktop" "$out/arkive-sync"; do
+            step "Checking it runs on both kinds of Mac" lipo "$binary" -verify_arch arm64 x86_64
+          done
+          step "Starting the command" "$out/arkive-sync" help
+          (cd "$out" && find . -type f -exec shasum -a 256 {} +)
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: mac
+          path: ${{ runner.temp }}/mac/
+          if-no-files-found: error
+          retention-days: 3
